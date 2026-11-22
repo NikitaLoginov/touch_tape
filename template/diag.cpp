@@ -12,7 +12,9 @@ using namespace daisy;
 // SRAM; a fault saves its registers and resets, a hang of more than 1 s resets through the
 // watchdog. After the reset the device runs normally and prints the report over USB serial.
 volatile DebugTrace __attribute__((section(".backup_sram"))) g_trace;
-static constexpr uint32_t kTraceArmed = 0x7A9E5EEDu;
+// Bumped from 0x7A9E5EED: the struct gained blocks_at_main, so a trace left by the old layout
+// in backup SRAM must not be accepted after flashing.
+static constexpr uint32_t kTraceArmed = 0x7B9E5EEDu;
 static DebugTrace trace_report;     // breadcrumbs from before the reset
 static bool have_report = false, report_hang = false;
 static constexpr int kVectors = 16 + 150;   // Cortex-M7 exceptions + STM32H750 interrupts
@@ -110,7 +112,7 @@ void TraceWatchdogStart(uint32_t ms) {
     IWDG1->KR = 0x5555;   // unlock the settings
     IWDG1->PR = 3;        // LSI 32 kHz / 32 = 1 kHz
     IWDG1->RLR = (ms > 4095) ? 4095 : ms;   // 1 ms per count
-    while (IWDG1->SR != 0) {}
+    for (uint32_t n = 0; n < 1000000u && (IWDG1->SR & (IWDG_SR_PVU | IWDG_SR_RVU | IWDG_SR_WVU)) != 0; n++) {}
     IWDG1->KR = 0xAAAA;   // refresh
 }
 
@@ -132,6 +134,8 @@ void TracePrint() {
                  report_hang ? "HANG (watchdog)" : (t.cause == 2 ? "UNHANDLED INTERRUPT" : "FAULT"),
                  TraceStageName(t.stage), (unsigned long)t.blocks, (unsigned long)t.main_loops,
                  (unsigned long)t.main_stage);
+    hw.PrintLine("  audio blocks since the main loop last ran: %lu (about 1500 per second; ~0 = audio stopped too)",
+                 (unsigned long)(t.blocks - t.blocks_at_main));
     if (t.cause == 2)
         hw.PrintLine("  interrupt: exception %lu = IRQ %ld", (unsigned long)t.ipsr, (long)t.ipsr - 16);
     if (!report_hang)

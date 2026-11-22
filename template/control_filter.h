@@ -24,27 +24,6 @@ private:
     bool  init_ = false;
 };
 
-// Holds a control's applied value until its input has been still for kSettleMs, then takes
-// the new value. One object per control, so each has its own timer.
-class SettleFilter {
-public:
-    static constexpr uint32_t kSettleMs = 150;
-
-    // in: control value (already through ControlFilter); now_ms: System::GetNow().
-    float Process(float in, uint32_t now_ms) {
-        if (!init_) { pending_ = out_ = in; moved_ms_ = now_ms; init_ = true; }
-        if (in != pending_) { pending_ = in; moved_ms_ = now_ms; }
-        else if (now_ms - moved_ms_ >= kSettleMs) out_ = pending_;
-        return out_;
-    }
-
-private:
-    float    pending_ = 0.0f;   // latest input, waiting to settle
-    float    out_ = 0.0f;       // applied value
-    uint32_t moved_ms_ = 0;     // time of the last input change
-    bool     init_ = false;
-};
-
 // Soft takeover for a knob shared between two jobs: the value only follows the knob once the
 // knob has reached it (within 0.01) or passed it since the job became active again.
 class Pickup {

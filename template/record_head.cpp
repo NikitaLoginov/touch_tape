@@ -125,6 +125,9 @@ void RecordHead::LeadSet(int n, long m, float l, float r)
 // the edges and the crossfade (the read stays on not-yet-written samples); else the burst ends.
 double RecordHead::Wobble(long k, long region_len, long xf)
 {
+    // Stutter off and nothing of it running: today the chance test below always fails at rate 0
+    // and returns 0.0, so return that without drawing Noise() (which the other users would see).
+    if (wob_rate_ == 0.0f && wob_len_ == 0 && wob_left_ <= 0 && wob_gap_ <= 0) return 0.0;
     if (wob_len_ == 0) {
         if (wob_left_ > 0) {
             if (wob_gap_ > 0) { wob_gap_--; return 0.0; }
@@ -358,6 +361,7 @@ void RecordHead::Write(long k, bool bounce, size_t region_start, long region_len
     // (5 ms up, 50 ms down) over a quiet floor, and fades in over the first kGenRamp passes.
     const float lvl = 0.5f * (fabsf(old_l[0] + old_l[1]) + fabsf(old_r[0] + old_r[1]));
     env_ += ((lvl > env_) ? 0.004f : 0.0004f) * (lvl - env_);
+    if (env_ < 1e-9f) env_ = 0.0f;   // settle: no endless decay into denormals (-180 dB)
     if (gen_ < kGenRamp) gen_ += 1.0f / (float)region_len;
     const float ramp = (gen_ < kGenRamp) ? gen_ / kGenRamp : 1.0f;
     const float hiss = age_hiss_ * ramp * (kNoiseFloor + kNoiseMod * env_);

@@ -42,9 +42,9 @@ public:
     bool   Bounces() const { return mode_ == PINGPONG; }
     size_t RegionStart() const { return (size_t)region_start_; }
     size_t RegionLen() const { return (size_t)region_len_; }
-    long   RegionXfade() const { return Xfade((long)region_len_); }   // crossfade of the current loop, samples
-    size_t RegionLead() const { return (size_t)region_start_; }      // the crossfade lead is the audio before this sample
-    long   RegionOvdXfade() const { return OvdXfade((long)region_len_); }   // overdub track seam, samples
+    long   RegionXfade() const { return reg_xfade_; }      // crossfade of the current loop, samples (cached)
+    size_t RegionLead() const { return reg_lead_; }       // the crossfade lead is the audio before this sample (cached)
+    long   RegionOvdXfade() const { return reg_ovdxf_; }  // overdub track seam, samples (cached)
 
 private:
     void UpdateRegion();                                // apply the loop set by SetRange now
@@ -56,7 +56,11 @@ private:
     long Xfade(long n) const;
     void Lead(long m, float& out_l, float& out_r) const;
     void LoopSample(long base, long n, long xf, long xo, long k, float& out_l, float& out_r) const;
-    void ReadAt(double rel, long base, long n, float& out_l, float& out_r) const;
+    // plain_below: the first loop sample where a crossfade / seam blend can apply (cached per loop),
+    // so reads below it are plain; < 0 = the zone of this loop is not cached.
+    void ReadAt(double rel, long base, long n, float& out_l, float& out_r, long plain_below) const;
+    long ZoneOf(long n) const;                        // that zone limit for a loop of n samples
+    void CacheRegion();                               // region crossfades / lead / zone (region or fade changed)
     long OvdXfade(long n) const;
     void OvdLead(long m, float& out_l, float& out_r) const;
     static constexpr long kOvdXfade = 480;   // overdub track seam at the loop end, samples (10 ms)
@@ -79,6 +83,10 @@ private:
     float range_b_;
     double region_start_;   // the playhead's loop
     double region_len_;
+    long reg_xfade_;        // cached for the current loop: crossfade, overdub seam, lead, seam zone
+    long reg_ovdxf_;
+    size_t reg_lead_;
+    long reg_zone_;
     bool writing_;
 
     Mode mode_;
@@ -98,6 +106,7 @@ private:
     double off_[2];     // per-grain read offset from start_, advanced by gdir_ * ratio_
     double gbase_[2];   // per-grain loop (start, length): the playhead's loop when the grain started
     double glen_[2];
+    long gzone_[2];   // cached seam-zone limit of each grain's loop (see ZoneOf)
     float glitch_;      // P06 glitch amount: chance that a starting grain jumps
     uint32_t seed_;     // random state for the glitch
     float Rand01();     // 0 .. 1
@@ -109,6 +118,7 @@ private:
     float rep_g_;                          // repeat share: 0 = grains .. 1 = repeat
     float rep_dir_;                        // playback direction at the press
     double rep_base_, rep_n_;              // the loop at the press (start, length)
+    long rep_zone_;                          // cached seam-zone limit of that loop
     double rep_start_;                     // slice start in that loop
     double rep_q_;                         // read position in the slice, tape samples
     double rep_len_, rep_next_len_;        // slice length now / from the next wrap on

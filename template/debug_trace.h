@@ -24,7 +24,8 @@ struct DebugTrace {
     uint32_t magic;       // kTraceArmed while the firmware runs
     uint32_t cause;       // 1 = fault (set by the fault handler)
     uint32_t blocks;      // audio callbacks so far
-    uint32_t main_loops;  // main loop passes so far
+    uint32_t main_loops;    // main loop passes so far
+    uint32_t blocks_at_main; // audio blocks counted at the main loop's last pass
     uint32_t stage;       // TraceStage the audio path is in
     // Fault registers and where it happened.
     uint32_t pc, lr, psr, cfsr, hfsr, bfar, mmfar;

@@ -20,7 +20,9 @@ extern float ovd_pre_l[kOvdPre], ovd_pre_r[kOvdPre];
 extern float pre_l[2][kPreRoll], pre_r[2][kPreRoll];   // two rings: one live, one frozen
 extern int   pre_live;                                 // ring the input is written to
 
-// Written by the main loop (or a test build), read by the audio callback.
+// Written by the main loop (or a test build), read by the audio callback; want_record is written
+// by the callback too (auto-stop when the tape buffer fills). Multi-flag changes in the main loop
+// run with interrupts off (ScopedIrqBlocker in controls.cpp): the callback sees all of one or none.
 extern volatile bool  want_play, want_record, want_overdub, want_live;
 extern volatile float battery, friction;
 extern volatile float shock_sev, crush_amt, phaser_p, glitch_amt;   // pad effects (pressure)
@@ -30,6 +32,7 @@ extern volatile float range_a, range_b;
 extern volatile int   mode;
 extern volatile float fade_ms, tape_type, drive, bump, tilt;
 extern volatile float age_coef, age_hiss, age_wob, age_wob_pitch, age_amount;
+constexpr float kOverdubKeep = 0.891f;   // overdub: share of the old layers kept per pass (-1 dB)
 extern volatile float volume, keep, mix;
 extern volatile bool  mix_mode;
 

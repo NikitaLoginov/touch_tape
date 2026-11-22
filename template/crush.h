@@ -8,7 +8,8 @@
 class Crush {
 public:
     // Once per block: pad pressure 0..1. Also sets this block's bit depth and hold rate from the
-    // smoothed amount (the blend weight stays smoothed per sample).
+    // smoothed amount left over from the previous block (amt_ before this block's smoothing; the
+    // blend weight stays smoothed per sample).
     void SetAmount(float a)
     {
         target_ = (a < 0.0f) ? 0.0f : (a > 1.0f ? 1.0f : a);

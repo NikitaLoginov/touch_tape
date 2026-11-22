@@ -47,7 +47,9 @@ static WindowShock shock;                           // P08 held: damaged tape un
 static Crush       crush;                           // P02 held: bits / sample rate down on the output
 static ::Phaser    phaser;                          // P05 held: vintage 4-stage phaser on the output
 
-// Written by main loop, read by audio callback
+// Written by main loop (controls.cpp pad handlers), read by audio callback; want_record is written
+// by the callback too (buffer full: auto-stop). Multi-flag changes in the main loop run with
+// interrupts off (ScopedIrqBlocker), so the callback sees all of one or none.
 volatile bool  want_play    = false;
 volatile bool  want_record  = false;
 volatile bool  want_overdub = false;
@@ -71,7 +73,7 @@ volatile float age_amount = 0.0f;   // S32 as set (live input wear)
 volatile float volume = 1.0f;   // output volume, 0 .. 2 (P01 + S35)
 // Right switch = overdub mode: up = aging + volume drop per pass, center = aging only, down = aging
 // only and P01 + S35 mixes the device output (0) with the dry input (1).
-volatile float keep = 0.891f;   // share of the old layers kept per pass (1 = no drop)
+volatile float keep = kOverdubKeep;   // share of the old layers kept per pass (1 = no drop)
 volatile bool  mix_mode = false;
 volatile float mix = 0.5f;      // device / dry input mix in mix_mode, 0 .. 1
 
@@ -87,11 +89,14 @@ static float   rec_gain = 0.0f;   // overdub write level 0..1, ramps on P11 on/o
 static float   mon_gain = 0.0f;   // input monitor through the tape sound 0..1, ramps like rec_gain
 static float   vol_s = 1.0f;      // smoothed output volume
 static float   mix_s = 0.5f;      // smoothed device / input mix
+static float   dev_c = 0.0f, dry_c = 0.0f;   // the two gains of a mix_s, recomputed only while it moves
+static float   gains_mix = NAN;              // the mix_s those gains belong to (NAN: none yet)
 static float   mixmode_s = 0.0f;  // 0 = normal output, 1 = mix output; 10 ms ramp between them
 static bool    head_ran = false;  // record head ran on the previous sample
 static bool    was_live = false;
 static float   live_gain = 0.0f;  // live input through the tape 0..1, 10 ms ramp
-static float   prt_l[32] = {}, prt_r[32] = {};   // printing effects: heard minus tape, delayed to the record head
+static constexpr int kPrtRing = 32;   // print delay ring, power of 2
+static float   prt_l[kPrtRing] = {}, prt_r[kPrtRing] = {};   // printing effects: heard minus tape, delayed to the record head
 static int     prt_i = 0;                        // next write index in that ring
 static float   print_w = 0.0f;                   // printing weight 0..1 (10 ms in, 100 ms out)
 static float   gin_w = 0.0f;                     // glitch on the overdub input 0..1 (10 ms ramp)
@@ -115,7 +120,7 @@ static void RecordInput(float in_l, float in_r, bool rec) {
     }
 }
 
-// The output: the device sound (fl, fr) with the dry input, volume (P01 + S35) and the device /
+// The output: the device sound (fl, fr) with the dry input, the volume (P01 + S35) and the device /
 // input mix (right switch down).
 static void OutputMix(float fl, float fr, float in_l, float in_r, float vol, float mixv, float mixmode,
                       float& out_l, float& out_r) {
@@ -124,7 +129,14 @@ static void OutputMix(float fl, float fr, float in_l, float in_r, float vol, flo
     mixmode_s = (mixmode > mixmode_s) ? fminf(mixmode_s + kRecFade, 1.0f) : fmaxf(mixmode_s - kRecFade, mixmode);
     // Normal: device + dry input monitor when not going to tape. Mix mode (right switch down):
     // equal-power mix of the device output and the dry input. 10 ms crossfade between the two.
-    const float dev = FastSinHalfPi(1.0f - mix_s), dry = FastSinHalfPi(mix_s);
+    // The gains depend only on mix_s: recompute them while it moves, reuse them once the smoothing
+    // has settled (mix_s stops changing exactly, so the values are identical to recomputing).
+    if (mix_s != gains_mix) {
+        dev_c = FastSinHalfPi(1.0f - mix_s);
+        dry_c = FastSinHalfPi(mix_s);
+        gains_mix = mix_s;
+    }
+    const float dev = dev_c, dry = dry_c;
     const float dry_g = fmaxf(1.0f - mon_gain - live_gain, 0.0f);   // dry input while not through the tape
     const float nl = fl + dry_g * in_l, nr = fr + dry_g * in_r;
     const float ml = dev * fl + dry * in_l, mr = dev * fr + dry * in_r;
@@ -199,7 +211,7 @@ static Block SetupBlock(size_t size) {
     const bool print_on = od && (glitch_amt > 0.0f || rep_on || shock_sev > 0.0f || phaser_p > 0.0f || crush_amt > 0.0f);
     player.SetPrint(print_on || print_w > 0.0f);
     // The record head writes 8 samples behind the playhead (RecordHead's kLag), sample k at k + 0.5.
-    const float prt_d = fminf(8.0f + 0.5f / fmaxf(tape_speed, 0.1f), 30.0f);
+    const float prt_d = fminf(8.0f + 0.5f / fmaxf(tape_speed, 0.1f), kPrtRing - 2);
     const int prt_d0 = (int)prt_d;
     const float prt_fr = prt_d - (float)prt_d0;
     // Beat repeat (P07): in fx box mode and while overdubbing, the BeatRepeat ring repeats the
@@ -286,8 +298,8 @@ void AudioCallback(AudioHandle::InputBuffer in,
                 PROF_BEGIN(t_head);
                 if (!head_ran) head.Start();   // re-sync to the playhead after a pause
                 // + the printed effects (what was heard minus the tape), delayed to this head position.
-                const float pa_l = prt_l[(prt_i - prt_d0) & 31], pb_l = prt_l[(prt_i - prt_d0 - 1) & 31];
-                const float pa_r = prt_r[(prt_i - prt_d0) & 31], pb_r = prt_r[(prt_i - prt_d0 - 1) & 31];
+                const float pa_l = prt_l[(prt_i - prt_d0) & (kPrtRing - 1)], pb_l = prt_l[(prt_i - prt_d0 - 1) & (kPrtRing - 1)];
+                const float pa_r = prt_r[(prt_i - prt_d0) & (kPrtRing - 1)], pb_r = prt_r[(prt_i - prt_d0 - 1) & (kPrtRing - 1)];
                 head.Process(player.Pos(), player.Step(), player.Bounces(),
                              player.RegionStart(), player.RegionLen(), player.RegionXfade(), player.RegionOvdXfade(), player.RegionLead(),
                              in_l + pa_l + prt_fr * (pb_l - pa_l), in_r + pa_r + prt_fr * (pb_r - pa_r), g, kp);
@@ -336,7 +348,7 @@ void AudioCallback(AudioHandle::InputBuffer in,
         }
         prt_l[prt_i] = pd_l;
         prt_r[prt_i] = pd_r;
-        prt_i = (prt_i + 1) & 31;
+        prt_i = (prt_i + 1) & (kPrtRing - 1);
         PROF_END(kProfTape, t_tape);
         OutputMix(fl, fr, in_l, in_r, vol, mixv, mixmode, out[0][i], out[1][i]);
     }
@@ -416,6 +428,7 @@ int main(void) {
 #ifdef DEBUG_TRACE
         IWDG1->KR = 0xAAAA;   // watchdog refresh
         g_trace.main_loops = g_trace.main_loops + 1;
+        g_trace.blocks_at_main = g_trace.blocks;
         if (System::GetNow() - trace_t >= 1000) {
             trace_t = System::GetNow();
             TracePrint();

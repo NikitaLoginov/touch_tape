@@ -51,6 +51,7 @@ public:
     {
         const float lvl = 0.5f * (fabsf(l) + fabsf(r));
         env_ += ((lvl > env_) ? 0.004f : 0.0004f) * (lvl - env_);
+        if (env_ < 1e-9f) env_ = 0.0f;   // settle: no endless decay into denormals (-180 dB)
         const float g = noise_ * (kNoiseFloor + kNoiseMod * env_);
         l += g * Noise();
         r += g * Noise();

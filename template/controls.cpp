@@ -15,7 +15,6 @@ static ControlFilter ctl[8];   // S30..S35, left fader (S36), right fader (S37)
 static Pickup drive_pick(0.5f, true);     // S35 normal job: drive
 static Pickup vol_pick(0.7071f, false);   // S35 while P01 is held: output volume (starts at unity)
 static Pickup mix_pick(0.5f, false);      // S35 while P01 is held, right switch down: device / input mix
-static constexpr float kOverdubKeep = 0.891f;     // overdub: old layers -1 dB per pass (switch up)
 static bool was_vol_mode = false, was_mixing = false;   // S35's job last pass (pick-up)
 
 // S32: overdub aging per pass, scaled by tape type. At amount = 1 the old layers get a per-pass
@@ -54,11 +53,14 @@ void StartControls() {
     // Pad callbacks (registered after settle)
     touch.pads().SetOnTouch([](uint16_t pad) {
         if (pad == 3) {                         // P03: play / stop (latched)
+            daisy::ScopedIrqBlocker irq_off;   // the audio callback sees all of these changes or none
             want_play = !want_play;
         } else if (pad == 10) {                 // P10: record start / stop (latched)
+            daisy::ScopedIrqBlocker irq_off;   // the audio callback sees all of these changes or none
             if (want_record) { want_record = false; }
             else { want_overdub = false; want_live = false; want_record = true; }
         } else if (pad == 11) {                 // P11: overdub start / stop (latched); nothing recorded: live input through the tape
+            daisy::ScopedIrqBlocker irq_off;   // the audio callback sees all of these changes or none
             if (want_overdub) { want_overdub = false; }
             else if (want_live) { want_live = false; }
             else if (!want_record && length > 0) { want_overdub = true; }

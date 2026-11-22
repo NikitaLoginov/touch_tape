@@ -18,6 +18,8 @@ void GrainPlayer::Init(const TapeFrame* tape, size_t capacity, float sample_rate
     sr_ = sample_rate;
 
     length_ = 0;
+    region_start_ = 0.0;   // placeholder loop: SetFadeMs below caches with it, UpdateRegion replaces it
+    region_len_ = 0.0;
     range_a_ = 0.0f;
     range_b_ = 1.0f;
     writing_ = false;
@@ -27,6 +29,7 @@ void GrainPlayer::Init(const TapeFrame* tape, size_t capacity, float sample_rate
     rep_g_ = 0.0f;
     rep_dir_ = 1.0f;
     rep_base_ = rep_n_ = rep_start_ = rep_q_ = 0.0;
+    rep_zone_ = 0;   // set with rep_base_ / rep_n_ when a repeat starts
     rep_len_ = rep_next_len_ = 2.0 * kRepXf;
     print_ = false;
     plain_l_ = plain_r_ = 0.0f;
@@ -47,6 +50,7 @@ void GrainPlayer::Init(const TapeFrame* tape, size_t capacity, float sample_rate
         off_[g] = 0.0;
         gbase_[g] = region_start_;
         glen_[g] = region_len_;
+        gzone_[g] = reg_zone_;
     }
 }
 
@@ -91,6 +95,9 @@ void GrainPlayer::SetFadeMs(float ms) {
     if (ms < 1.0f) ms = 1.0f;
     else if (ms > 2000.0f) ms = 2000.0f;
     fade_len_ = ms * 0.001f * sr_;
+    CacheRegion();   // the region crossfade (and its zone) follows the S33 time
+    for (int g = 0; g < 2; g++) gzone_[g] = ZoneOf((long)glen_[g]);   // playing grains follow S33 too
+    rep_zone_ = ZoneOf((long)rep_n_);                                // and a running repeat
 }
 
 void GrainPlayer::SetPreRoll(const float* l, const float* r, size_t len, size_t phase) {
@@ -118,6 +125,7 @@ void GrainPlayer::Reset() {
         off_[g] = 0.0;
         gbase_[g] = region_start_;
         glen_[g] = region_len_;
+        gzone_[g] = reg_zone_;
     }
 }
 
@@ -126,6 +134,16 @@ void GrainPlayer::UpdateRegion() {
     NextRegion(region_start_, region_len_);
     if (region_len_ >= 1.0) pos_ = Wrap(pos_, region_len_);
     else pos_ = 0.0;
+    CacheRegion();
+}
+
+// The cached values of the current loop, recomputed wherever its inputs change (the loop itself,
+// or the S33 crossfade time).
+void GrainPlayer::CacheRegion() {
+    reg_xfade_ = Xfade((long)region_len_);
+    reg_ovdxf_ = OvdXfade((long)region_len_);
+    reg_lead_ = (size_t)region_start_;
+    reg_zone_ = ZoneOf((long)region_len_);
 }
 
 // The loop set by SetRange. Left fader (range_a_) sets the start, right fader (range_b_) the loop
@@ -168,6 +186,7 @@ void GrainPlayer::Apply() {
     region_start_ = ns;
     region_len_ = nl;
     pos_ = Wrap(pos_, region_len_);
+    CacheRegion();
 }
 
 void GrainPlayer::StartGrain(int g) {
@@ -181,6 +200,7 @@ void GrainPlayer::StartGrain(int g) {
     off_[g] = 0.0;
     gbase_[g] = region_start_;
     glen_[g] = region_len_;
+    gzone_[g] = reg_zone_;
     // Glitch (P06): sometimes the grain starts at a random place in the loop instead, some
     // backwards. The playhead is not affected.
     if (glitch_ > 0.0f && Rand01() < glitch_) {
@@ -224,6 +244,18 @@ long GrainPlayer::Xfade(long n) const {
 // Overdub track seam (whole samples): kOvdXfade, at most half the loop.
 long GrainPlayer::OvdXfade(long n) const {
     return (kOvdXfade < n / 2) ? kOvdXfade : n / 2;
+}
+
+// The first loop sample of a loop of n samples where any blend can apply: the recording crossfade
+// from n - Xfade(n), the overdub seam from n - OvdXfade(n), and the sample at n (the lead) always.
+// Reads with both loop samples below it are plain, so ReadAt can skip the blend math.
+long GrainPlayer::ZoneOf(long n) const {
+    long z = n;
+    const long xf = Xfade(n);
+    if (xf >= 1 && n - xf < z) z = n - xf;
+    const long xo = OvdXfade(n);
+    if (xo >= 1 && n - xo < z) z = n - xo;
+    return z;
 }
 
 // Sample m of the recording, or of the lead-in when m < 0 (silence when out of range).
@@ -303,13 +335,30 @@ void GrainPlayer::LoopSample(long base, long n, long xf, long xo, long k, float&
 }
 
 // Both tracks at position rel (0 .. n) of the loop of n samples starting at base, interpolated
-// between loop samples.
-void GrainPlayer::ReadAt(double rel, long base, long n, float& out_l, float& out_r) const {
-    const long xf = Xfade(n);
-    const long xo = OvdXfade(n);
+// between the two neighbouring loop samples.
+void GrainPlayer::ReadAt(double rel, long base, long n, float& out_l, float& out_r, long plain_below) const {
     long k0 = (long)rel;
     if (k0 >= n) k0 = n - 1;
     const float frac = (float)(rel - (double)k0);
+    // Both loop samples below the cached seam zone of this loop (and inside the recording): no crossfade
+    // and no seam blend applies, so LoopSample would return tape_[base + k] as is (recording, plus the
+    // overdub track when it exists) - computed here directly, without Xfade / OvdXfade.
+    if (k0 >= 0 && k0 + 1 < plain_below && base >= 0 && base + k0 + 1 < (long)length_) {
+        const TapeFrame& a = tape_[base + k0];
+        const TapeFrame& b = tape_[base + k0 + 1];
+        float l0 = a.rec_l, r0 = a.rec_r, l1 = b.rec_l, r1 = b.rec_r;
+        if (has_ovd_) {
+            l0 += a.ovd_l;
+            r0 += a.ovd_r;
+            l1 += b.ovd_l;
+            r1 += b.ovd_r;
+        }
+        out_l = l0 + frac * (l1 - l0);
+        out_r = r0 + frac * (r1 - r0);
+        return;
+    }
+    const long xf = Xfade(n);
+    const long xo = OvdXfade(n);
     float l0, r0, l1, r1;
     LoopSample(base, n, xf, xo, k0, l0, r0);
     LoopSample(base, n, xf, xo, k0 + 1, l1, r1);   // k0 + 1 = n: what follows the end (the lead)
@@ -373,6 +422,7 @@ void GrainPlayer::Process(float& out_l, float& out_r) {
         rep_on_ = true;
         rep_base_ = region_start_;
         rep_n_ = region_len_;
+        rep_zone_ = reg_zone_;
         rep_start_ = pos_;
         rep_dir_ = dir_;
         rep_q_ = 0.0;
@@ -391,12 +441,12 @@ void GrainPlayer::Process(float& out_l, float& out_r) {
         if (coincide) {
             // Both grains read the same point of the same loop (the usual case: they ride the
             // playhead) and their Hann windows add up to exactly 1, so one read is the whole output.
-            ReadAt(rel0, (long)gbase_[0], (long)glen_[0], l, r);
+            ReadAt(rel0, (long)gbase_[0], (long)glen_[0], l, r, gzone_[0]);
         } else {
             // Grain 1's window is 1 - grain 0's (50 % overlap).
             float l0, r0, l1, r1;
-            ReadAt(rel0, (long)gbase_[0], (long)glen_[0], l0, r0);
-            ReadAt(rel1, (long)gbase_[1], (long)glen_[1], l1, r1);
+            ReadAt(rel0, (long)gbase_[0], (long)glen_[0], l0, r0, gzone_[0]);
+            ReadAt(rel1, (long)gbase_[1], (long)glen_[1], l1, r1, gzone_[1]);
             const float w0 = 0.5f - 0.5f * cosf(kTwoPi * phase_);
             l = l1 + w0 * (l0 - l1);
             r = r1 + w0 * (r0 - r1);
@@ -411,19 +461,19 @@ void GrainPlayer::Process(float& out_l, float& out_r) {
             plain_l_ = l;
             plain_r_ = r;
         } else {
-            ReadAt(pos_, (long)region_start_, (long)region_len_, plain_l_, plain_r_);
+            ReadAt(pos_, (long)region_start_, (long)region_len_, plain_l_, plain_r_, reg_zone_);
         }
     }
 
     if (rep_on_ || rep_g_ > 0.0f) {
         float vl, vr;
-        ReadAt(Wrap(rep_start_ + rep_dir_ * rep_q_, rep_n_), (long)rep_base_, (long)rep_n_, vl, vr);
+        ReadAt(Wrap(rep_start_ + rep_dir_ * rep_q_, rep_n_), (long)rep_base_, (long)rep_n_, vl, vr, rep_zone_);
         const double k = rep_q_ - (rep_len_ - kRepXf);
         if (k >= 0.0) {
             const float u = (float)(k / kRepXf);
             const float c = FastSinHalfPi(1.0f - u), s = FastSinHalfPi(u);
             float ll, lr;
-            ReadAt(Wrap(rep_start_ + rep_dir_ * (k - kRepXf), rep_n_), (long)rep_base_, (long)rep_n_, ll, lr);
+            ReadAt(Wrap(rep_start_ + rep_dir_ * (k - kRepXf), rep_n_), (long)rep_base_, (long)rep_n_, ll, lr, rep_zone_);
             vl = c * vl + s * ll;
             vr = c * vr + s * lr;
         }
