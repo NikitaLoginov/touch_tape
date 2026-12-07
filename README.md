@@ -61,7 +61,7 @@ https://discord.com/channels/802197755442626590/1575535209711935588
 
 **LED:** on while recording or overdubbing.
 
-// How to play it:
+#### How to play it:
 
 I’ll add a video here where I’ll try to walk you thru how I see the Touch Tape. 
 At the core of it it’s a looper, so you’ll need to have something to record into it and then twist some knobs and see what happens. 
